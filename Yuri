@@ -1,0 +1,451 @@
+-- Vexora Hub (Reescrito)
+-- Funcionalidades: ESP flutuante, Aimbot super sticky, Noclip, Label YT clicável (cópia silenciosa)
+-- Versão otimizada, modular e com melhor gerenciamento de estado
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+
+-- ============================================
+-- CONFIGURAÇÕES
+-- ============================================
+local Settings = {
+    ESPEnabled = false,
+    AimbotEnabled = false,
+    NoclipEnabled = false,
+    TargetDistance = 500,
+    TargetSwitchThreshold = 50,
+    StickyExtraDistance = 200,
+}
+
+-- ============================================
+-- ESTADO
+-- ============================================
+local State = {
+    LastTarget = nil,
+    ESPTexts = {},
+    Minimized = false,
+    Connections = {},
+}
+
+-- ============================================
+-- UTILITÁRIOS
+-- ============================================
+local function isHider(player)
+    if not player or not player.Character then return false end
+    local team = player.Team
+    if team then
+        local name = team.Name:lower()
+        if name:find("hide") or name:find("hider") then return true end
+    end
+    if player:GetAttribute("Role") == "Hider" then return true end
+    return false
+end
+
+local function isPlayerDowned(player)
+    if not player then return true end
+    local char = player.Character
+    if not char then return true end
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+    local torso = char:FindFirstChild("Torso") or char:FindFirstChild("UpperTorso")
+
+    if not hum or not hrp then return true end
+    if hum.Health <= 0 then return true end
+    if not hum.Parent or not hrp.Parent then return true end
+
+    local state = hum:GetState()
+    if state == Enum.HumanoidStateType.Dead then return true end
+    if state == Enum.HumanoidStateType.Physics then return true end
+    if state == Enum.HumanoidStateType.FallingDown then return true end
+    if hum.PlatformStand then return true end
+
+    if hrp.Velocity.Y < -30 then return true end
+
+    local up = hrp.CFrame.UpVector
+    if up:Dot(Vector3.new(0, 1, 0)) < 0.3 then return true end
+
+    if head and torso and head.Position.Y < torso.Position.Y - 1 then
+        return true
+    end
+
+    if char:FindFirstChild("Ragdoll") or char:FindFirstChild("Downed") or
+       char:FindFirstChild("Dead") or char:FindFirstChild("Knocked") then
+        return true
+    end
+
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if animator then
+        for _, track in pairs(animator:GetPlayingAnimationTracks()) do
+            local name = track.Name:lower()
+            if name:find("dead") or name:find("ragdoll") or name:find("knock") then
+                return true
+            end
+        end
+    end
+
+    if hrp.Position.Y < -100 then return true end
+    return false
+end
+
+local function isAliveAndStanding(player)
+    if not player then return false end
+    local char = player.Character
+    if not char then return false end
+    if isPlayerDowned(player) then return false end
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp then return false end
+    if hum.Health <= 0 then return false end
+    if not hum.Parent or not hrp.Parent then return false end
+    return true
+end
+
+-- ============================================
+-- ESP
+-- ============================================
+local function createESPText(player)
+    if State.ESPTexts[player] then return end
+    local char = player.Character
+    if not char then return end
+    local head = char:FindFirstChild("Head")
+    if not head then return end
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "VexoraESP"
+    billboard.AlwaysOnTop = true
+    billboard.Size = UDim2.new(0, 100, 0, 50)
+    billboard.StudsOffset = Vector3.new(0, 2.5, 0)
+    billboard.Adornee = head
+    billboard.Parent = head
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.Text = "HIDER"
+    label.TextColor3 = Color3.fromRGB(255, 50, 50)
+    label.Font = Enum.Font.GothamBlack
+    label.TextSize = 20
+    label.TextStrokeTransparency = 0.5
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.Parent = billboard
+
+    State.ESPTexts[player] = billboard
+end
+
+local function removeESPText(player)
+    local gui = State.ESPTexts[player]
+    if gui then
+        gui:Destroy()
+        State.ESPTexts[player] = nil
+    end
+end
+
+local function updateESP()
+    if not Settings.ESPEnabled then
+        for player, _ in pairs(State.ESPTexts) do
+            removeESPText(player)
+        end
+        return
+    end
+
+    for _, player in pairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        if not player.Character then
+            removeESPText(player)
+            continue
+        end
+        if isHider(player) and isAliveAndStanding(player) then
+            createESPText(player)
+            local head = player.Character:FindFirstChild("Head")
+            local gui = State.ESPTexts[player]
+            if head and gui and gui.Adornee ~= head then
+                gui.Adornee = head
+            end
+        else
+            removeESPText(player)
+        end
+    end
+end
+
+-- ============================================
+-- AIMBOT - SUPER STICKY
+-- ============================================
+local function getNearestHider()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+
+    local target = State.LastTarget
+    if target and target.part and target.part.Parent then
+        if isAliveAndStanding(target.player) and isHider(target.player) then
+            local dist = (root.Position - target.part.Position).Magnitude
+            if dist < (Settings.TargetDistance + Settings.StickyExtraDistance) then
+                return target
+            end
+        end
+    end
+
+    local bestDist = math.huge
+    local best = nil
+    for _, player in pairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        if not player.Character then continue end
+        if not isHider(player) or not isAliveAndStanding(player) then continue end
+
+        local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then continue end
+
+        local dist = (root.Position - hrp.Position).Magnitude
+        if dist < Settings.TargetDistance and dist < bestDist then
+            bestDist = dist
+            best = { player = player, part = hrp }
+        end
+    end
+    return best
+end
+
+local function updateAimbot()
+    if not Settings.AimbotEnabled then return end
+
+    local char = LocalPlayer.Character
+    if not char then return end
+    local cam = Workspace.CurrentCamera
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    if State.LastTarget and not isAliveAndStanding(State.LastTarget.player) then
+        State.LastTarget = nil
+    end
+
+    if not State.LastTarget then
+        State.LastTarget = getNearestHider()
+    end
+
+    if State.LastTarget and State.LastTarget.part then
+        local targetPos = State.LastTarget.part.Position
+        local camPos = cam.CFrame.Position
+        cam.CFrame = CFrame.new(camPos, targetPos)
+    end
+end
+
+-- ============================================
+-- NOCLIP
+-- ============================================
+local function applyNoclip(enabled)
+    local char = LocalPlayer.Character
+    if not char then return end
+    for _, part in pairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = not enabled
+        end
+    end
+end
+
+local function setupNoclipListener()
+    local char = LocalPlayer.Character
+    if not char then return end
+    local conn = char.DescendantAdded:Connect(function(part)
+        if Settings.NoclipEnabled and part:IsA("BasePart") then
+            part.CanCollide = false
+        end
+    end)
+    table.insert(State.Connections, conn)
+end
+
+-- ============================================
+-- INTERFACE GRÁFICA
+-- ============================================
+local function buildUI()
+    local old = CoreGui:FindFirstChild("VexoraHub")
+    if old then old:Destroy() end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "VexoraHub"
+    screenGui.ResetOnSpawn = false
+    screenGui.Parent = CoreGui
+
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Size = UDim2.new(0, 260, 0, 180)
+    mainFrame.Position = UDim2.new(0, 10, 0, 10)
+    mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+    mainFrame.BackgroundTransparency = 0.1
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Active = true
+    mainFrame.Draggable = true
+    mainFrame.Parent = screenGui
+    Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+
+    local stroke = Instance.new("UIStroke", mainFrame)
+    stroke.Color = Color3.fromRGB(60, 60, 80)
+    stroke.Thickness = 2
+
+    local minBtn = Instance.new("TextButton", mainFrame)
+    minBtn.Size = UDim2.new(0, 30, 0, 30)
+    minBtn.Position = UDim2.new(1, -35, 0, 5)
+    minBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+    minBtn.Text = "-"
+    minBtn.TextColor3 = Color3.new(1, 1, 1)
+    minBtn.Font = Enum.Font.GothamBold
+    minBtn.TextSize = 18
+    Instance.new("UICorner", minBtn)
+
+    local title = Instance.new("TextLabel", mainFrame)
+    title.Size = UDim2.new(1, -40, 0, 30)
+    title.Position = UDim2.new(0, 5, 0, 5)
+    title.BackgroundTransparency = 1
+    title.Text = "⚡ VEXORA HUB"
+    title.TextColor3 = Color3.fromRGB(255, 50, 50)
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 16
+    title.TextXAlignment = Enum.TextXAlignment.Left
+
+    local btnContainer = Instance.new("Frame", mainFrame)
+    btnContainer.Size = UDim2.new(1, -10, 1, -40)
+    btnContainer.Position = UDim2.new(0, 5, 0, 35)
+    btnContainer.BackgroundTransparency = 1
+
+    local function createBtn(name, text, y)
+        local btn = Instance.new("TextButton")
+        btn.Name = name
+        btn.Size = UDim2.new(1, 0, 0, 35)
+        btn.Position = UDim2.new(0, 0, 0, y)
+        btn.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+        btn.Text = text
+        btn.TextColor3 = Color3.new(0.9, 0.9, 0.9)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 14
+        Instance.new("UICorner", btn)
+        btn.Parent = btnContainer
+        return btn
+    end
+
+    local espBtn = createBtn("ESPBtn", "👁️ ESP: OFF", 0)
+    local aimBtn = createBtn("AimBtn", "🎯 AIMBOT: OFF", 40)
+    local noclipBtn = createBtn("NoclipBtn", "👻 NOCLIP: OFF", 80)
+
+    local statusLbl = Instance.new("TextLabel", mainFrame)
+    statusLbl.Size = UDim2.new(1, 0, 0, 25)
+    statusLbl.Position = UDim2.new(0, 0, 1, -30)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Text = ""
+    statusLbl.TextColor3 = Color3.fromRGB(150, 150, 150)
+    statusLbl.Font = Enum.Font.GothamMedium
+    statusLbl.TextSize = 12
+
+    -- YT Label clicável (copia link silenciosamente)
+    local ytLabel = Instance.new("TextButton", mainFrame)
+    ytLabel.Size = UDim2.new(0, 150, 0, 20)
+    ytLabel.Position = UDim2.new(0, 5, 1, -22)
+    ytLabel.BackgroundTransparency = 1
+    ytLabel.Text = "YT: Yuri_blox0x"
+    ytLabel.TextColor3 = Color3.fromRGB(150, 150, 180)
+    ytLabel.Font = Enum.Font.GothamMedium
+    ytLabel.TextSize = 14
+    ytLabel.TextXAlignment = Enum.TextXAlignment.Left
+    ytLabel.AutoButtonColor = false -- não muda de cor ao passar mouse ou clicar
+
+    -- Evento de clique silencioso
+    ytLabel.MouseButton1Click:Connect(function()
+        local link = "https://youtube.com/@yuri_blox0x?si=NY135Or_DXJ1Trb5"
+        pcall(function()
+            if setclipboard then
+                setclipboard(link)
+            end
+        end)
+        -- Nenhuma mensagem, nenhum print, nenhuma notificação
+    end)
+
+    -- ========== EVENTOS ==========
+    minBtn.MouseButton1Click:Connect(function()
+        State.Minimized = not State.Minimized
+        local targetSize = State.Minimized and UDim2.new(0, 260, 0, 40) or UDim2.new(0, 260, 0, 180)
+        local tween = TweenService:Create(mainFrame, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Size = targetSize
+        })
+        tween:Play()
+        minBtn.Text = State.Minimized and "+" or "-"
+        btnContainer.Visible = not State.Minimized
+        statusLbl.Visible = not State.Minimized
+        ytLabel.Visible = not State.Minimized
+    end)
+
+    espBtn.MouseButton1Click:Connect(function()
+        Settings.ESPEnabled = not Settings.ESPEnabled
+        espBtn.Text = Settings.ESPEnabled and "👁️ ESP: ON" or "👁️ ESP: OFF"
+        espBtn.BackgroundColor3 = Settings.ESPEnabled and Color3.fromRGB(0, 150, 0) or Color3.fromRGB(40, 40, 50)
+        if not Settings.ESPEnabled then
+            for player, _ in pairs(State.ESPTexts) do
+                removeESPText(player)
+            end
+        end
+    end)
+
+    aimBtn.MouseButton1Click:Connect(function()
+        Settings.AimbotEnabled = not Settings.AimbotEnabled
+        aimBtn.Text = Settings.AimbotEnabled and "🎯 AIMBOT: ON" or "🎯 AIMBOT: OFF"
+        aimBtn.BackgroundColor3 = Settings.AimbotEnabled and Color3.fromRGB(150, 0, 0) or Color3.fromRGB(40, 40, 50)
+        if not Settings.AimbotEnabled then
+            State.LastTarget = nil
+        end
+    end)
+
+    noclipBtn.MouseButton1Click:Connect(function()
+        Settings.NoclipEnabled = not Settings.NoclipEnabled
+        noclipBtn.Text = Settings.NoclipEnabled and "👻 NOCLIP: ON" or "👻 NOCLIP: OFF"
+        noclipBtn.BackgroundColor3 = Settings.NoclipEnabled and Color3.fromRGB(100, 0, 150) or Color3.fromRGB(40, 40, 50)
+        applyNoclip(Settings.NoclipEnabled)
+        if Settings.NoclipEnabled then
+            setupNoclipListener()
+        end
+    end)
+
+    return {
+        StatusLabel = statusLbl,
+        MainFrame = mainFrame,
+    }
+end
+
+-- ============================================
+-- INICIALIZAÇÃO E LOOP
+-- ============================================
+local UI = buildUI()
+
+local function updateStatus()
+    local parts = {}
+    if Settings.ESPEnabled then table.insert(parts, "ESP") end
+    if Settings.AimbotEnabled then table.insert(parts, "AIM") end
+    if Settings.NoclipEnabled then table.insert(parts, "NOCLIP") end
+    UI.StatusLabel.Text = table.concat(parts, " ")
+end
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    task.wait(0.5)
+    if Settings.NoclipEnabled then
+        applyNoclip(true)
+        setupNoclipListener()
+    else
+        applyNoclip(false)
+    end
+    State.LastTarget = nil
+end)
+
+RunService.RenderStepped:Connect(function()
+    updateStatus()
+    updateESP()
+    updateAimbot()
+    if Settings.NoclipEnabled then
+        applyNoclip(true)
+    end
+end)
+
+print("Vexora Hub carregado com sucesso!")
+print("Aimbot: Super sticky - mantém o alvo mesmo se ele se afastar até " .. Settings.StickyExtraDistance .. " unidades além do alcance.")
+print("YouTube: @yuri_blox0x (clique no label para copiar o link silenciosamente)")
